@@ -105,6 +105,24 @@ protected:
                                                             grouped_weights);
     }
 
+    // Describes X [N, T, C] or Y [N, D, T, C] as the [T, N, D * C] that oneDNN expects. The strides come from the layout because
+    // both batch-major and time-major formats reach this impl: query_formats() has no effect on dynamic nodes, which keep bfyx.
+    static dnnl::memory::desc get_layer_memory_desc(const layout& l) {
+        const auto shape = l.get_shape();
+        const auto pitches = l.get_pitches();
+        const auto time_axis = shape.size() - 2;
+        const auto channel_axis = shape.size() - 1;
+        const auto num_dir = shape.size() == 4 ? shape[1] : 1;
+        OPENVINO_ASSERT(num_dir == 1 || l.format == format::ybfx,
+                        "[GPU] Bidirectional onednn gru_seq supports only ybfx output, but got ",
+                        l.to_short_string());
+        const dnnl::memory::dims dims = {static_cast<dnnl::memory::dim>(shape[time_axis]),
+                                         static_cast<dnnl::memory::dim>(shape[0]),
+                                         static_cast<dnnl::memory::dim>(num_dir * shape[channel_axis])};
+        const dnnl::memory::dims strides = {pitches[time_axis], pitches[0], pitches[channel_axis]};
+        return {dims, onednn::convert_data_type(l.data_type), strides};
+    }
+
     static std::shared_ptr<dnnl::lbr_gru_forward::primitive_desc> get_gru_primitive_descriptor(const kernel_impl_params& impl_params, cldnn::engine& engine,
                                                                                                const dnnl::primitive_attr& attr,
                                                                                                ov::op::RecurrentSequenceDirection direction) {
@@ -112,9 +130,7 @@ protected:
         auto num_dir = static_cast<size_t>(prim->num_directions());
         assert(prim->linear_before_reset);
         const auto& src_shape = impl_params.get_input_layout(0).get_shape();
-        auto mod_src_shape = src_shape;
-        std::swap(mod_src_shape[0], mod_src_shape[1]);
-        auto input_md = onednn::layout_to_memory_desc(impl_params.get_input_layout(0).clone_with_other_shape(mod_src_shape), dnnl::memory::format_tag::abc);
+        auto input_md = get_layer_memory_desc(impl_params.get_input_layout(0));
         auto initial_hidden_shape_mod = impl_params.get_input_layout(1).get_shape();
         initial_hidden_shape_mod = { 1, num_dir, initial_hidden_shape_mod[0], initial_hidden_shape_mod[2] };
         auto initial_hidden =  onednn::layout_to_memory_desc(impl_params.get_input_layout(1).clone_with_other_shape(initial_hidden_shape_mod));
@@ -131,9 +147,7 @@ protected:
         auto b_layout = impl_params.get_input_layout(4).clone_with_other_shape(B_shape_mod);
         b_layout.format = cldnn::format::bfyx;
         auto B_md = onednn::layout_to_memory_desc(b_layout);
-        auto out_shape = impl_params.get_output_layout().get_shape();
-        out_shape = {out_shape[2], out_shape[0], num_dir*out_shape[3], 1};
-        auto output_md = onednn::layout_to_memory_desc(impl_params.get_output_layout().clone_with_other_shape(out_shape), dnnl::memory::format_tag::abc);
+        auto output_md = get_layer_memory_desc(impl_params.get_output_layout());
         auto output1_md = onednn::layout_to_memory_desc(impl_params.get_output_layout().clone_with_other_shape(initial_hidden_shape_mod));
         OPENVINO_ASSERT(input_md.get_format_kind() != dnnl::memory::format_kind::any,
                         "[GPU] The format kind of the input memory descriptor of onednn gru_seq cannot be 'any'.");
@@ -198,9 +212,7 @@ void save(BinaryOutputBuffer& ob) const override {
             num_dir = 2;
         }
         const auto& src_shape = impl_params->get_input_layout(0).get_shape();
-        auto mod_src_shape = src_shape;
-        std::swap(mod_src_shape[0], mod_src_shape[1]);
-        auto input_md = onednn::layout_to_memory_desc(impl_params->get_input_layout(0).clone_with_other_shape(mod_src_shape), dnnl::memory::format_tag::abc);
+        auto input_md = get_layer_memory_desc(impl_params->get_input_layout(0));
         auto initial_hidden_shape_mod = impl_params->get_input_layout(1).get_shape();
         initial_hidden_shape_mod = {1, num_dir, initial_hidden_shape_mod[0], initial_hidden_shape_mod[2]};
         auto initial_hidden_md = onednn::layout_to_memory_desc(impl_params->get_input_layout(1).clone_with_other_shape(initial_hidden_shape_mod));
@@ -215,9 +227,7 @@ void save(BinaryOutputBuffer& ob) const override {
         auto B_shape_mod = impl_params->get_input_layout(4).get_shape();
         B_shape_mod = {1, num_dir, 4, B_shape_mod[1]/4};
         auto B_md = onednn::layout_to_memory_desc(impl_params->get_input_layout(4).clone_with_other_shape(B_shape_mod));
-        auto out_shape = impl_params->get_output_layout().get_shape();
-        out_shape = {out_shape[2], out_shape[0], out_shape[3]*num_dir};
-        auto output_md = onednn::layout_to_memory_desc(impl_params->get_output_layout().clone_with_other_shape(out_shape), dnnl::memory::format_tag::abc);
+        auto output_md = get_layer_memory_desc(impl_params->get_output_layout());
         auto output1_md = onednn::layout_to_memory_desc(impl_params->get_output_layout(1).clone_with_other_shape(initial_hidden_shape_mod));
 
         auto prim_desc = std::make_shared<dnnl::lbr_gru_forward::primitive_desc>(

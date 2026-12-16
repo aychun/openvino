@@ -5,8 +5,11 @@
 #include <limits>
 #include <vector>
 #include "single_op_tests/gru_sequence.hpp"
+#include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_constants.hpp"
 #include "common_test_utils/test_enums.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gru_sequence.hpp"
 
 using ov::test::GRUSequenceTest;
 using ov::test::InputShape;
@@ -19,6 +22,45 @@ namespace {
         TEST_P(GRUSequenceNoClipGPUTest, InferenceKeepsSequencePrimitive) {
         run();
         ov::test::CheckNumberOfNodesWithType(compiledModel, "GRU_Seq", 1);
+    }
+
+    // GRUSequenceTest fills weights and inputs with whole numbers from 0 to 9. They saturate the gates, so the output is the
+    // same even if batch and sequence are mixed up. Values in [-1, 1) show the difference.
+    class GRUSequenceBatchGPUTest : public GRUSequenceTest {
+    protected:
+        void SetUp() override {
+            GRUSequenceTest::SetUp();
+            for (const auto& op : function->get_ops()) {
+                if (!ov::is_type<ov::op::v5::GRUSequence>(op)) {
+                    continue;
+                }
+                for (size_t port = 3; port < 6; ++port) {  // W, R, B
+                    const auto tensor = make_small_values(op->get_input_element_type(port), op->get_input_shape(port), port);
+                    op->input(port).replace_source_output(std::make_shared<ov::op::v0::Constant>(tensor));
+                }
+            }
+        }
+
+        void generate_inputs(const std::vector<ov::Shape>& shapes) override {
+            inputs.clear();
+            for (size_t i = 0; i < function->inputs().size(); ++i) {
+                const auto& input = function->input(i);
+                inputs.insert({input.get_node_shared_ptr(), make_small_values(input.get_element_type(), shapes[i], i)});
+            }
+        }
+
+    private:
+        static ov::Tensor make_small_values(const ov::element::Type& type, const ov::Shape& shape, size_t seed) {
+            return ov::test::utils::create_and_fill_tensor(type,
+                                                           shape,
+                                                           ov::test::utils::InputGenerateData(-1, 2, 1000, static_cast<int32_t>(seed + 1)));
+        }
+    };
+
+    TEST_P(GRUSequenceBatchGPUTest, Inference) {
+        run();
+        const bool is_bidirectional = std::get<5>(GetParam()) == ov::op::RecurrentSequenceDirection::BIDIRECTIONAL;
+        ov::test::CheckNumberOfNodesWithType(compiledModel, "GRU_Seq", is_bidirectional ? 2 : 1);
     }
 
     std::vector<SequenceTestsMode> mode{SequenceTestsMode::CONVERT_TO_TI_MAX_SEQ_LEN_CONST,
@@ -187,6 +229,32 @@ namespace {
                                     ::testing::Values(ov::op::RecurrentSequenceDirection::FORWARD),
                                     ::testing::Values(InputLayerType::CONSTANT),
                                     ::testing::Values(ov::element::f32),
+                                    ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                            GRUSequenceTest::getTestCaseName);
+
+    INSTANTIATE_TEST_SUITE_P(smoke_GRUSequenceBatch, GRUSequenceBatchGPUTest,
+                            ::testing::Combine(
+                                    ::testing::Values(SequenceTestsMode::PURE_SEQ),
+                                    ::testing::Values(ov::test::static_shapes_to_test_representation(std::vector<ov::Shape>{{3, 5, 4}, {3, 1, 6}, {3}})),
+                                    ::testing::ValuesIn(activations_onednn),
+                                    ::testing::ValuesIn(clip),
+                                    ::testing::ValuesIn(linear_before_reset_onednn),
+                                    ::testing::ValuesIn(direction),
+                                    ::testing::Values(InputLayerType::CONSTANT),
+                                    ::testing::ValuesIn(netPrecisions),
+                                    ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                            GRUSequenceTest::getTestCaseName);
+
+    INSTANTIATE_TEST_SUITE_P(smoke_GRUSequenceBatchBidirect, GRUSequenceBatchGPUTest,
+                            ::testing::Combine(
+                                    ::testing::Values(SequenceTestsMode::PURE_SEQ),
+                                    ::testing::Values(ov::test::static_shapes_to_test_representation(std::vector<ov::Shape>{{3, 5, 4}, {3, 2, 6}, {3}})),
+                                    ::testing::ValuesIn(activations_onednn),
+                                    ::testing::ValuesIn(clip),
+                                    ::testing::ValuesIn(linear_before_reset_onednn),
+                                    ::testing::ValuesIn(direction_bi),
+                                    ::testing::Values(InputLayerType::CONSTANT),
+                                    ::testing::ValuesIn(netPrecisions),
                                     ::testing::Values(ov::test::utils::DEVICE_GPU)),
                             GRUSequenceTest::getTestCaseName);
 

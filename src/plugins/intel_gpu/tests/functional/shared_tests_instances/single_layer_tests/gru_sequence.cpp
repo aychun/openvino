@@ -3,6 +3,7 @@
 //
 
 #include <limits>
+#include <sstream>
 #include <vector>
 #include "single_op_tests/gru_sequence.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
@@ -12,7 +13,11 @@
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/split.hpp"
+#include "openvino/op/squeeze.hpp"
 
 using ov::test::GRUSequenceTest;
 using ov::test::InputShape;
@@ -76,6 +81,51 @@ namespace {
         ov::test::CheckNumberOfNodesWithType(compiledModel, "GRU_Seq", is_bidirectional ? 2 : 1);
     }
 
+    // X is the second half of a split along the channels. With a dynamic sequence length the split runs in place, and X is a
+    // part of the split's input buffer: it has padding along the channels.
+    class GRUSequencePaddedInputGPUTest : public GRUSequenceUnsaturatedGPUTest {
+    protected:
+        void SetUp() override {
+            GRUSequenceUnsaturatedGPUTest::SetUp();
+            const auto x = function->get_parameters()[0];
+            const auto& shape = x->get_partial_shape();
+            const auto wide_x = std::make_shared<ov::op::v0::Parameter>(x->get_element_type(), ov::PartialShape{shape[0], 1, shape[1], shape[2] * 2});
+            const auto relu = std::make_shared<ov::op::v0::Relu>(wide_x);
+            const auto split = std::make_shared<ov::op::v1::Split>(relu, ov::op::v0::Constant::create(ov::element::i32, {}, {3}), 2);
+            const auto squeeze = std::make_shared<ov::op::v0::Squeeze>(split->output(1), ov::op::v0::Constant::create(ov::element::i32, {1}, {1}));
+            x->output(0).replace(squeeze->output(0));
+            function->replace_parameter(0, wide_x);
+            function->validate_nodes_and_infer_types();
+        }
+
+        void generate_inputs(const std::vector<ov::Shape>& target_shapes) override {
+            auto shapes = target_shapes;
+            shapes[0] = {target_shapes[0][0], 1, target_shapes[0][1], target_shapes[0][2] * 2};
+            GRUSequenceUnsaturatedGPUTest::generate_inputs(shapes);
+        }
+    };
+
+    TEST_P(GRUSequencePaddedInputGPUTest, InferenceKeepsSequencePrimitive) {
+        run();
+        ov::test::CheckNumberOfNodesWithType(compiledModel, "GRU_Seq", 1);
+    }
+
+    // Runs the model after an export and import, where the GRU primitive is created from the blob.
+    class GRUSequenceImportedGPUTest : public GRUSequenceUnsaturatedGPUTest {
+    protected:
+        void compile_model() override {
+            GRUSequenceUnsaturatedGPUTest::compile_model();
+            std::stringstream blob;
+            compiledModel.export_model(blob);
+            compiledModel = core->import_model(blob, targetDevice, configuration);
+        }
+    };
+
+    TEST_P(GRUSequenceImportedGPUTest, InferenceKeepsSequencePrimitive) {
+        run();
+        ov::test::CheckNumberOfNodesWithType(compiledModel, "GRU_Seq", 1);
+    }
+
     std::vector<SequenceTestsMode> mode{SequenceTestsMode::CONVERT_TO_TI_MAX_SEQ_LEN_CONST,
                                         SequenceTestsMode::CONVERT_TO_TI_RAND_SEQ_LEN_CONST,
                                         SequenceTestsMode::CONVERT_TO_TI_RAND_SEQ_LEN_PARAM,
@@ -136,6 +186,11 @@ namespace {
         {{{}, {{3, 5, 4}}}, {{}, {{3, 2, 6}}}, {{}, {{3}}}},
         {{{3, -1, 4}, {{3, 5, 4}, {3, 2, 4}}}, {{3, 2, 6}, {{3, 2, 6}, {3, 2, 6}}}, {{3}, {{3}, {3}}}},
     };
+    const std::vector<std::vector<InputShape>> input_shapes_padded = {
+        {{{1, -1, 4}, {{1, 5, 4}, {1, 2, 4}}}, {{1, 1, 6}, {{1, 1, 6}, {1, 1, 6}}}, {{1}, {{1}, {1}}}},
+        {{{3, -1, 4}, {{3, 5, 4}, {3, 2, 4}}}, {{3, 1, 6}, {{3, 1, 6}, {3, 1, 6}}}, {{3}, {{3}, {3}}}},
+    };
+    const std::vector<InputShape> input_shapes_imported = {{{}, {{3, 5, 4}}}, {{}, {{3, 1, 6}}}, {{}, {{3}}}};
     std::vector<size_t> seq_lengths_zero_clip{2};
     std::vector<size_t> seq_lengths_clip_non_zero{20};
     std::vector<size_t> batch{10};
@@ -277,6 +332,32 @@ namespace {
                                     ::testing::ValuesIn(clip),
                                     ::testing::ValuesIn(linear_before_reset_onednn),
                                     ::testing::ValuesIn(direction_bi),
+                                    ::testing::Values(InputLayerType::CONSTANT),
+                                    ::testing::ValuesIn(netPrecisions),
+                                    ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                            GRUSequenceTest::getTestCaseName);
+
+    INSTANTIATE_TEST_SUITE_P(smoke_GRUSequencePaddedInput, GRUSequencePaddedInputGPUTest,
+                            ::testing::Combine(
+                                    ::testing::ValuesIn(mode_onednn),
+                                    ::testing::ValuesIn(input_shapes_padded),
+                                    ::testing::ValuesIn(activations_onednn),
+                                    ::testing::ValuesIn(clip),
+                                    ::testing::ValuesIn(linear_before_reset_onednn),
+                                    ::testing::Values(ov::op::RecurrentSequenceDirection::FORWARD),
+                                    ::testing::Values(InputLayerType::CONSTANT),
+                                    ::testing::ValuesIn(netPrecisions),
+                                    ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                            GRUSequenceTest::getTestCaseName);
+
+    INSTANTIATE_TEST_SUITE_P(smoke_GRUSequenceImported, GRUSequenceImportedGPUTest,
+                            ::testing::Combine(
+                                    ::testing::ValuesIn(mode_onednn),
+                                    ::testing::Values(input_shapes_imported),
+                                    ::testing::ValuesIn(activations_onednn),
+                                    ::testing::ValuesIn(clip),
+                                    ::testing::ValuesIn(linear_before_reset_onednn),
+                                    ::testing::Values(ov::op::RecurrentSequenceDirection::FORWARD),
                                     ::testing::Values(InputLayerType::CONSTANT),
                                     ::testing::ValuesIn(netPrecisions),
                                     ::testing::Values(ov::test::utils::DEVICE_GPU)),

@@ -33,7 +33,7 @@ protected:
         {
             int i = 0;
             auto& input = instance.input_memory(i);
-            auto offset = onednn::get_offset(instance.get_input_layout(i), _pd.dnnl::primitive_desc_base::src_desc(i));
+            auto offset = get_layer_offset(instance.get_input_layout(i));
             auto mem = input.get_onednn_memory(_pd.dnnl::primitive_desc_base::src_desc(i), offset);
             args.insert({DNNL_ARG_SRC_LAYER, mem});
         }
@@ -75,7 +75,7 @@ protected:
 
         {
             auto& output = instance.output_memory();
-            auto offset = onednn::get_offset(instance.get_output_layout(), _pd.dnnl::primitive_desc_base::dst_desc(0));
+            auto offset = get_layer_offset(instance.get_output_layout());
             auto mem = output.get_onednn_memory(_pd.dnnl::primitive_desc_base::dst_desc(0), offset);
             args.insert({DNNL_ARG_DST_LAYER, mem});
         }
@@ -121,6 +121,12 @@ protected:
                                          static_cast<dnnl::memory::dim>(num_dir * shape[channel_axis])};
         const dnnl::memory::dims strides = {pitches[time_axis], pitches[0], pitches[channel_axis]};
         return {dims, onednn::convert_data_type(l.data_type), strides};
+    }
+
+    // Byte offset of the first element for get_layer_memory_desc(). onednn::get_offset() ignores padding along the channels, which
+    // X has when an in-place crop of a dynamic shape produces it.
+    static int64_t get_layer_offset(const layout& l) {
+        return static_cast<int64_t>(l.get_linear_offset() * data_type_traits::size_of(l.data_type));
     }
 
     static std::shared_ptr<dnnl::lbr_gru_forward::primitive_desc> get_gru_primitive_descriptor(const kernel_impl_params& impl_params, cldnn::engine& engine,

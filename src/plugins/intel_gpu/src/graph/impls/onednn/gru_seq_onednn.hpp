@@ -61,6 +61,8 @@ struct GRUSeqImplementationManager : public ImplementationManager {
         for (size_t idx = 0 ; idx < node.get_dependencies().size(); idx++) {
             in_fmts[idx] = format::get_default_format(out_rank);
         }
+        // oneDNN reads the layer input as {sequence, batch, features}, see get_gru_primitive_descriptor()
+        in_fmts[0] = format::fbyx;
         out_fmts[0] = format::ybfx;
         out_fmts[1] = format::bfyx;
 
